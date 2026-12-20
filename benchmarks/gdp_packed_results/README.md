@@ -37,6 +37,51 @@ Packed lost to stock in 91 of 200 selected cases. The worst was 0.636× at 16,38
 
 [All 430 timings](h40.csv) · [All 430 errors](h40-accuracy.csv) · [Control implementation](compare_11021.py). The largest packed error ratios versus stock against FP32 were 1.0175 for output and 1.0160 for state, rounded up.
 
+### Repeat on the PR head
+
+[Guarded grid](guarded-grid.csv) · [Accuracy seed 42](guarded-accuracy-42.csv) · [Accuracy seed 113](guarded-accuracy-113.csv) · [Adjacent batches](guarded-extended.csv) · [Adjacent errors](guarded-extended-accuracy.csv)
+
+The repeat on [64e94377](https://github.com/i-goldberg/flashinfer/commit/64e9437786619235eb46f26221c242abacbb6dbf) used the same 1,408 cells and timing procedure. Both 705-case accuracy tables were identical to their corresponding first runs. On the adjacent layouts, the option fell back in every case, giving 1.0003× over 198 timings and 99/99 reference passes. Median sampled SM clocks were 2,062 MHz for every sweep. The observed range was 1,665–2,062 MHz for the repeat, 2,047–2,062 MHz for the native follow-up and 2,062 MHz for H10 stress.
+
+|Heads|Stock µs|Packed µs|Stock / packed|Slower|Clear losses|Clear losses in both runs|
+|---|---:|---:|---:|---:|---:|---:|
+|10|237.64|227.74|1.0438×|86 / 352|73|65|
+|20|421.43|391.93|1.0751×|18 / 352|10|8|
+|40|780.69|703.78|1.1092×|7 / 352|0|0|
+|80|1,610.91|1,313.78|1.2254×|4 / 352|0|0|
+|All|595.73|535.99|1.1113×|115 / 1,408|83|73|
+
+All seven H40 point losses were two-sequence fallback cases. The slowest relative result came at H10 and 8K with eight singletons, raw Q/K, cold L2 and `gfi`, 92.67 → 101.41 µs or 0.899× [0.897, 0.914]. The largest gain was the same batch under pre-normalized `gslow` and warm L2, 331.31 → 132.70 µs or 2.497× [2.482, 2.510].
+
+### Native SM100a follow-up
+
+[FlashInfer #11092 at 90cd2e66](https://github.com/flashinfer-ai/flashinfer/pull/11092) adds a native SM100a route. Its public measurements use a 148-SM B200. Its host and native planners also emit correction schedules at 152 SMs. We tested the unmodified implementation files from that commit overlaid on the guarded PR branch. No checkpoint writes. Its SM100a three-way split in the probe is guarded by a 148-block grid. The 152-SM experiment measures the route selected on this device.
+
+The [476 cases](h40-native.csv) use the original 430 patterns plus the 23 basic patterns at each of 13,312 and 21,504 tokens. Seed, cache, graph ordering, block sampling and per-case references follow the H40 experiment above. To separate policies on identical data the first two captures omit the new SM100 H40 long-sequence classes from the route registry. This gives the regular split and the packed schedule, including stock fallback on the other lengths. The third capture enables the unmodified native registry with packed off. A separate untimed call enables both options and checks that it preserves the native output and state bit for bit. The fourth capture runs cuDNN. [All numerical errors](h40-native-accuracy.csv) and the block files accompany the results. The supplemental tables are provided as measurements with an offline verifier. The executable runners in this archive cover the standard grid and #11021.
+
+|Cases on this GB200|Count|Stock µs|Packed µs|Native µs|Stock / packed|Stock / native|Native wins vs packed|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|Original #11021 set|430|740.83|711.82|536.86|1.041×|1.380×|314|
+|Lengths where packed applies|200|895.68|822.15|583.75|1.089×|1.534×|164|
+|One forced slow head|68|1,102.97|1,087.98|548.23|1.014×|2.012×|68|
+|Full follow-up set|476|740.83|714.54|542.35|1.037×|1.366×|344|
+
+The native route won all 68 one-head pairs, but it lost to stock in 122/476 and to cuDNN in 28/476. At 32K with mixed gates it took 2,367.89 µs versus 1,021.33 µs stock and 882.08 µs packed. At 16K with head 0 slow it took 570.78 µs versus 1,153.92 µs stock and 1,156.68 µs packed. With both changes present, native dispatch took precedence and all 476 output and final-state pairs agreed bit for bit with native alone. Both policies passed the relative-error criterion against the independent FP32 recurrence in all 476 cases.
+
+### H10 gate stress test
+
+The [92 H10 cases](h10-stress.csv) apply the 23 basic no-checkpoint H40 patterns to 10 heads at 8K, 16K, 32K and 64K. The last-head case moves from head 39 to head 9. The same zero initial state, seed 65, normalized Q/K and warm-cache timing protocol apply. There are three graphs per input. [All 92 checks](h10-stress-accuracy.csv) passed against the FP32 recurrence.
+
+|Length|Stock / packed|Slower than stock|
+|---|---:|---:|
+|8,192|1.2010×|16 / 23|
+|16,384|1.2675×|14 / 23|
+|32,768|1.0092×|3 / 23|
+|65,536|0.9999×|7 / 23|
+|All|1.1133×|40 / 92|
+
+A few large gains lift the mean. The 16K case with head 0 slow for the first three quarters took 933.98 → 204.69 µs, 4.563×. The worst regression, mixed gates at 64K, took 577.82 → 694.14 µs, 0.833×. The eight cases with one forced slow head averaged 0.997× over stock. At 64K with head 0 forced slow, stock and packed took 4,687.73 and 4,628.04 µs versus 652.18 µs for cuDNN. The 92-case stress result should be kept separate from the broad H10 grid.
+
 ## How to reproduce
 
 Use this benchmark branch with the FlashInfer development environment and submodules installed. Run from the checkout root, with no prebuilt JIT cache taking precedence over the checkout. Avoid concurrent work on the selected GPU. Compiling the independent reference requires nvcc.

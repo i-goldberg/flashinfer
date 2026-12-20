@@ -35,6 +35,9 @@ def timing(name, n):
         assert 0 < float(row["low95"]) <= float(row["speedup"]) <= float(row["high95"])
         assert min(float(row[c]) for c in ["base_us", "candidate_us"]) > 0
     blocks = [r for f in root.glob(f"{name}-blocks-H*.csv") for r in read(f)]
+    current = name.startswith(("eight-", "combined-"))
+    if current:
+        assert blocks
     if blocks:
         lookup = {key(r): r for r in blocks}
         assert len(lookup) == len(blocks) == n
@@ -47,6 +50,13 @@ def timing(name, n):
             ratios = sorted(a / t for a, t in zip(*times, strict=True))
             m = int(row["paired_blocks"])
             assert len(ratios) == m
+            if current:
+                assert m == (30 if "-stress" in name or "-edge" in name else 28)
+                for k in ("base_MHz", "candidate_MHz"):
+                    freqs = [float(x) for x in b[k].split()]
+                    assert len(freqs) == m
+                    assert all(math.isfinite(x) and x > 0 for x in freqs)
+                assert all(math.isfinite(x) and x > 0 for v in times for x in v)
             idx = max(0, int((m - 1.96 * math.sqrt(m)) / 2))
             for col, expected in [
                 ("low95", ratios[idx]),
@@ -193,3 +203,47 @@ if __name__ == "__main__" and (root / "h40.csv").exists():
         match("h10-stress", 92, None)
     if (root / "h40-native.csv").exists():
         match("h40-native", 476, "followup")
+
+
+def check_combined(prefix, edge10, edge40):
+    """Recompute both cache timings and match each input to a reference check."""
+    for tag, n in (
+        ("grid", 352),
+        ("stress10", 92),
+        ("stress40", 476),
+        ("edge10", edge10),
+        ("edge40", edge40),
+    ):
+        name = f"{prefix}-{tag}"
+        timing(name, n * 2)
+        accuracy(f"{name}-errors", n)
+        keys = {key(row) for row in read(root / f"{name}.csv")}
+        cases = read(root / f"{name}-errors.csv")
+        assert keys == {key(dict(r, cache=c)) for r in cases for c in ("warm", "cold")}
+        assert all(
+            math.isfinite(float(v)) and float(v) >= 0
+            for row in cases
+            for k, v in row.items()
+            if k.endswith(("_rel", "_max_abs"))
+        )
+    accuracy(f"{prefix}-grid-errors-113", 352)
+    cases42 = read(root / f"{prefix}-grid-errors.csv")
+    cases113 = read(root / f"{prefix}-grid-errors-113.csv")
+    assert {r["seed"] for r in cases113} == {"113"}
+    assert {r["seed"] for r in cases42} == {"42"}
+    fields = ("name", "gate", "mode", "heads")
+    assert {tuple(r[k] for k in fields) for r in cases42} == {
+        tuple(r[k] for k in fields) for r in cases113
+    }
+
+
+if __name__ == "__main__":
+    if (root / "eight-grid.csv").exists():
+        check_combined("eight", 20, 47)
+    if (root / "combined-grid.csv").exists():
+        check_combined("combined", 34, 54)
+    if (root / "combined-standalone.csv").exists():
+        timing("combined-standalone", 1408)
+        accuracy("combined-standalone-errors", 705)
+        timing("combined-adjacent", 198)
+        accuracy("combined-adjacent-errors", 99)

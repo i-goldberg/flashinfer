@@ -105,6 +105,54 @@ __global__ void __launch_bounds__(N)
     for (int i = id; i < nflags; i += N) flags[i] = 0;
   if (id == 0) *mode = !!exact;
 }
+
+// The long packed grid uses only uniform, even boundaries. Sample the
+// same 512 gates per head in shorter windows to resolve partial decay.
+// Adjacent lanes read the 40 contiguous floats of one sampling step.
+template <int Heads>
+__global__ void __launch_bounds__(N)
+    classify_long(const float* __restrict__ g, const float*, int t, int bound,
+                  const int* __restrict__ safe, const int*, int* __restrict__ dst, int words,
+                  int first, int stop, int* mode, int* flags, int nflags) {
+  constexpr int windows = 16, width = 32, stride = N / windows, lanes = stride / Heads;
+  constexpr int need = Heads == 10 ? 3 : 6;
+  static_assert(stride % Heads == 0 && width % lanes == 0);
+  __shared__ int parts[N];
+  const int id = threadIdx.x, w = id / stride, lane = id % stride;
+  const int begin = t * (2 * w + 1) / (2 * windows) - width / 2;
+  const int a = id < words ? safe[id] : 0;
+  const int b = id + N < words ? safe[id + N] : 0;
+  int part = 0;
+#pragma unroll
+  for (int k = 0; k < width / lanes; ++k) {
+    float x = g[begin * Heads + lane + k * stride];
+    part += min(0, __float2int_rn(log2f(x + 1.e-10f) * 65536.f));
+  }
+  parts[id] = part;
+  __syncthreads();
+  unsigned run = 0;
+  if (id < Heads) {
+    unsigned mask = 0;
+#pragma unroll
+    for (int r = 0; r < windows; ++r) {
+      int sum = 0;
+#pragma unroll
+      for (int k = 0; k < lanes; ++k) sum += parts[r * stride + k * Heads + id];
+      // The planner's bound is a 64-token log sum, twice this window.
+      mask |= static_cast<unsigned>(2 * sum > bound) << r;
+    }
+    run = mask;
+#pragma unroll
+    for (int k = 1; k < need; ++k) run &= mask >> k;
+  }
+  const int exact = __syncthreads_or(run != 0);
+  if (id < words) dst[id] = exact && id >= first && id < stop ? 0 : a;
+  int other = id + N;
+  if (other < words) dst[other] = exact && other >= first && other < stop ? 0 : b;
+  if (exact)
+    for (int k = id; k < nflags; k += N) flags[k] = 0;
+  if (id == 0) *mode = !!exact;
+}
 }  // namespace
 namespace {
 using bf = __nv_bfloat16;
@@ -225,14 +273,19 @@ void Prefix(int64_t q, int64_t k, int64_t v, int64_t g, int64_t beta, int64_t se
   TVM_FFI_ICHECK(err == cudaSuccess) << cudaGetErrorString(err);
 }
 
-void Probe(int64_t g, int64_t beta, int64_t t, int64_t bound, int64_t safe, int64_t fine,
-           int64_t dst, int64_t words, int64_t first, int64_t count, int64_t mode, int64_t flags,
-           int64_t nflags, int64_t device, int64_t stream) {
+void Probe(int64_t g, int64_t beta, int64_t t, int64_t heads, int64_t bound, int64_t safe,
+           int64_t fine, int64_t dst, int64_t words, int64_t first, int64_t count, int64_t mode,
+           int64_t flags, int64_t nflags, int64_t device, int64_t stream) {
   TVM_FFI_ICHECK(g && beta && safe && fine && dst && mode && flags);
-  TVM_FFI_ICHECK((t == 8192 || t == 16384) && words <= N * 2 && first > 0 && count == 151 &&
+  const bool short_grid = heads == 10 && (t == 8192 || t == 16384) && count == 151;
+  const bool full = (t >= 65521 && t <= 65536);
+  const bool long_grid = (heads == 10 && (t == 32768 || full) && count == 152) ||
+                         (heads == 40 && full && count == 153);
+  TVM_FFI_ICHECK((short_grid || (long_grid && safe == fine)) && words <= N * 2 && first > 0 &&
                  first + count + 3 <= words && first + count + 18 >= words && nflags >= 0);
   tvm::ffi::CUDADeviceGuard guard(static_cast<int>(device));
-  classify<<<1, N, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+  auto kernel = short_grid ? classify : (heads == 10 ? classify_long<10> : classify_long<40>);
+  kernel<<<1, N, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const float*>(g), reinterpret_cast<const float*>(beta), t, bound,
       reinterpret_cast<const int*>(safe), reinterpret_cast<const int*>(fine),
       reinterpret_cast<int*>(dst), words, first, first + count, reinterpret_cast<int*>(mode),

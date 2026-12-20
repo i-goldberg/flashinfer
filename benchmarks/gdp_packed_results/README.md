@@ -1,5 +1,9 @@
 # GDP prefill on NVIDIA GB200
 
+**[Current results and reproduction instructions](COMBINED.md)** cover packed scans with slow-decay correction against #11092 and against the #11021 merge. The sections below retain earlier results for comparison.
+
+## Earlier versions
+
 The benchmark code and tables live on a separate branch of the fork. The guarded kernel change is [64e94377](https://github.com/i-goldberg/flashinfer/commit/64e9437786619235eb46f26221c242abacbb6dbf). It is based on [57818e73](https://github.com/flashinfer-ai/flashinfer/commit/57818e73e68d832ec8c9e21be8fb69e5d314cf73), the merge of [FlashInfer #11021](https://github.com/flashinfer-ai/flashinfer/pull/11021).
 
 All inputs are synthetic. Each comparison runs on one GB200 with 152 SMs. The runs use the PyTorch 26.06 image, torch 2.13.0a0, CUDA 13.3, cuDNN frontend 1.34.0 and backend 92801. Independent sweeps ran on separate GPUs. Each pair or group of graphs shared its GPU, tensors, cache protocol and timing loop. The operation produces the full BF16 output and a separate FP32 final state. No checkpoint writes or model throughput measurements are included.
@@ -37,7 +41,7 @@ Packed lost to stock in 91 of 200 selected cases. The worst was 0.636× at 16,38
 
 [All 430 timings](h40.csv) · [All 430 errors](h40-accuracy.csv) · [Control implementation](compare_11021.py). The largest packed error ratios versus stock against FP32 were 1.0175 for output and 1.0160 for state, rounded up.
 
-### Repeat on the PR head
+### Repeat on the guarded head
 
 [Guarded grid](guarded-grid.csv) · [Accuracy seed 42](guarded-accuracy-42.csv) · [Accuracy seed 113](guarded-accuracy-113.csv) · [Adjacent batches](guarded-extended.csv) · [Adjacent errors](guarded-extended-accuracy.csv)
 
@@ -82,7 +86,9 @@ The [92 H10 cases](h10-stress.csv) apply the 23 basic no-checkpoint H40 patterns
 
 A few large gains lift the mean. The 16K case with head 0 slow for the first three quarters took 933.98 → 204.69 µs, 4.563×. The worst regression, mixed gates at 64K, took 577.82 → 694.14 µs, 0.833×. The eight cases with one forced slow head averaged 0.997× over stock. At 64K with head 0 forced slow, stock and packed took 4,687.73 and 4,628.04 µs versus 652.18 µs for cuDNN. The 92-case stress result should be kept separate from the broad H10 grid.
 
-## How to reproduce
+## How to reproduce the earlier version
+
+For this section use benchmark commit `720196efa30f568511f756ee1d8dc8b4c0c7db55`.
 
 Use this benchmark branch with the FlashInfer development environment and submodules installed. Run from the checkout root, with no prebuilt JIT cache taking precedence over the checkout. Avoid concurrent work on the selected GPU. Compiling the independent reference requires nvcc.
 
@@ -119,7 +125,7 @@ The transfer answers what the other scheduling policy does on this hardware. It 
 
 ## Earlier results
 
-The tables below predate the rebase. These runs used [78157a9d](https://github.com/flashinfer-ai/flashinfer/commit/78157a9d6116d75ba0a55915d4dcaffabbcf6ddf) as the pinned baseline except for the direct ablations. They are kept for repeatability and to expose regressions. Only the merged tables above describe the current integration.
+The tables below predate the rebase. These runs used [78157a9d](https://github.com/flashinfer-ai/flashinfer/commit/78157a9d6116d75ba0a55915d4dcaffabbcf6ddf) as the pinned baseline except for the direct ablations. They are kept for repeatability and to expose regressions. See the [combined comparison](COMBINED.md) for the latest results.
 
 |Files|Coverage|
 |---|---|

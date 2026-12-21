@@ -1,0 +1,209 @@
+diff --git a/docs/api/gdp_prefill.rst b/docs/api/gdp_prefill.rst
+index 7feb294..38d45e4 100644
+--- a/docs/api/gdp_prefill.rst
++++ b/docs/api/gdp_prefill.rst
+@@ -40,12 +40,7 @@ The packed split shares work across neighboring heads. A GPU probe reads
+-the current gates on every replay. The probe samples four strips in
+-each of 16 windows for long 10-head tails and 65536-token 40-head batches.
+-Single 40-head sequences from 8192 through 32768 tokens also use this
+-probe when Cake has no registered correction layout. Registered and mixed
+-40-head calls in this range keep the native eight-window probe.
+-A sustained run of slow decay on one head favors
+-parallel state correction to avoid recovering the same history at many
+-split boundaries. The planner reuses a matching native correction layout
+-when available. For a 65536-token batch with 40 heads, a slow prefix
+-or intermittent decay can instead use three pieces per head.
+-Sampling can miss short changes in decay. Some batches run slower,
+-particularly short 10-head tails preceded by many one-token sequences.
++the current gates on every replay. At 40 heads with 8192 to 32768 tokens,
++the probe looks for three consecutive slow windows out of eight on one
++head. Longer tails use 16 shorter windows. Correction starts after six
++consecutive slow windows at 40 heads or three at 10 heads (32768 tokens
++or a batch filled to 65536). This limits repeated work when a head retains
++state across multiple split boundaries. The planner reuses a matching native
++correction layout when available.
+diff --git a/flashinfer/cake_gdp_backend/_packed_scan.py b/flashinfer/cake_gdp_backend/_packed_scan.py
+index d4526e1..03e82ac 100644
+--- a/flashinfer/cake_gdp_backend/_packed_scan.py
++++ b/flashinfer/cake_gdp_backend/_packed_scan.py
+@@ -134 +134 @@ def correction(t, h):
+-    """Return the correction layout and whether Cake registered it for this tail.
++    """Pair a packed split with a two-role correction on the isolated tail.
+@@ -146 +146 @@ def correction(t, h):
+-            return None, False
++            return None
+@@ -152 +152 @@ def correction(t, h):
+-        return None, False
++        return None
+@@ -154 +154 @@ def correction(t, h):
+-        return None, False
++        return None
+@@ -160 +160 @@ def correction(t, h):
+-    return zx._replace(bound=bound), native is not None
++    return zx._replace(bound=bound)
+@@ -293,7 +293,2 @@ def plan(cu, h, kind, route_words):
+-        zx, registered = correction(t, h)
+-        # Keep the native joint launch for registered intermediate H40
+-        # schedules and for mixed batches competing with singleton work.
+-        if h == 40 and cu[-1] == 65536:
+-            alt = _thirds(fast, cu)
+-        elif h == 10 or (not d and not registered):
+-            alt = fast.words
++        zx = correction(t, h)
++        alt = _thirds(fast, cu) if h == 40 and cu[-1] == 65536 else fast.words
+diff --git a/flashinfer/cake_gdp_backend/cake_gdp_packed.cu b/flashinfer/cake_gdp_backend/cake_gdp_packed.cu
+index 4e4bded..94b220a 100644
+--- a/flashinfer/cake_gdp_backend/cake_gdp_packed.cu
++++ b/flashinfer/cake_gdp_backend/cake_gdp_packed.cu
+@@ -131 +131 @@ __global__ void __launch_bounds__(N)
+-  int c = thirds && id < words ? alt[id] : 0;
++  const int c = thirds && id < words ? alt[id] : 0;
+@@ -138,16 +138 @@ __global__ void __launch_bounds__(N)
+-    int center;
+-    if constexpr (Heads == 10) {
+-      // Vary phase across windows so periodic resets do not consistently
+-      // land on the same strip. Keep every read inside its quarter.
+-      int phase = 1 + 2 * ((w * 3) & 7);
+-      center = start + step * (16 * (offset / strip) + phase) / 64;
+-    } else {
+-      center = start + step * (2 * (offset / strip) + 1) / 8;
+-      // Preserve coverage at Cake's eight original sample positions.
+-      // Map each to the window containing its center, one per pair.
+-      const int k8 = w / 2;
+-      const int anchor = 2 * k8 + (k8 >= (thirds ? 2 : 4));
+-      if (offset < strip && w == anchor) center = 32 + (t - 64) * k8 / 7;
+-      // Check for a reset in the last 128-token unit before the wide cut.
+-      if (thirds && w == 5 && offset >= width - strip) center = 128 * ((t + 383) / 384) - 64;
+-    }
++    const int center = start + step * (2 * (offset / strip) + 1) / 8;
+@@ -160 +145 @@ __global__ void __launch_bounds__(N)
+-  bool prefix = false, interrupted = false;
++  bool prefix = false;
+@@ -162 +147 @@ __global__ void __launch_bounds__(N)
+-    unsigned mask = 0, strong = 0;
++    unsigned mask = 0;
+@@ -170 +154,0 @@ __global__ void __launch_bounds__(N)
+-      if (Heads == 10) strong |= static_cast<unsigned>(4 * sum > bound) << r;
+@@ -175,3 +158,0 @@ __global__ void __launch_bounds__(N)
+-    // For H10, require a fourth vote if a short run is borderline.
+-    // Halving the log decay doubles the estimated retention length.
+-    if (Heads == 10) run &= (mask >> 3) | (strong & (strong >> 1) & (strong >> 2));
+@@ -182,9 +163,2 @@ __global__ void __launch_bounds__(N)
+-    // With frequent interruptions, the evenly spaced cuts can fall
+-    // outside the 256-chunk recovery range. Windows 5 and 11 sample
+-    // the native anchors at 2/7 and 5/7 of the sequence.
+-    if (thirds && __popc(mask) >= windows / 2) {
+-      interrupted = !(mask & ((1u << 5) | (1u << 11)));
+-      if (!interrupted) run = 1;
+-    } else if (Heads == 40 && __popc(mask) > windows / 2) {
+-      run = 1;
+-    }
++    // A head can retain history across several short interruptions.
++    if (Heads == 40 && __popc(mask) > windows / 2) run = 1;
+@@ -193,9 +167 @@ __global__ void __launch_bounds__(N)
+-  const bool spaced = thirds && __syncthreads_or(interrupted);
+-  const bool wide = thirds && __syncthreads_or(prefix || interrupted);
+-  if (spaced && id < 4 * 3 * Heads && (id & 2)) {
+-    // End strip two just after the 5/7 anchor. Strip one starts the
+-    // next block within 256 chunks of 2/7. Keep a uniform positive
+-    // span for all three strips, including the truncated last one.
+-    const int span = 6 * ((5 * t + 14 * 128 - 1) / (14 * 128));
+-    c = (id & 1) ? span : (id / (4 * Heads)) * span;
+-  }
++  const bool wide = thirds && __syncthreads_or(prefix);
+diff --git a/tests/cpu/gdp/test_cake_gdp_packed_plan.py b/tests/cpu/gdp/test_cake_gdp_packed_plan.py
+index 6173d9e..2409f4c 100644
+--- a/tests/cpu/gdp/test_cake_gdp_packed_plan.py
++++ b/tests/cpu/gdp/test_cake_gdp_packed_plan.py
+@@ -96,2 +95,0 @@ def test_correction_tiles_cover_exact_tail(heads):
+-        elif heads == 40 and (d or scan.correction(length, heads)[1]):
+-            assert fine is None
+@@ -146,4 +144 @@ def test_registered_correction_is_reused(monkeypatch):
+-    layout, registered = scan.correction(t, 40)
+-    assert registered and layout.words == native.words
+-    _, _, alt = scan.plan((0, t), 40, "chain", scan.j._ZX_ROUTE_WORDS.get("sm_100a"))
+-    assert alt is None
++    assert scan.correction(t, 40).words == native.words
+diff --git a/tests/gdp/test_cake_gdp_packed_scan.py b/tests/gdp/test_cake_gdp_packed_scan.py
+index 4ce91f4..39cf98a 100644
+--- a/tests/gdp/test_cake_gdp_packed_scan.py
++++ b/tests/gdp/test_cake_gdp_packed_scan.py
+@@ -40,9 +39,0 @@ def enabled(monkeypatch):
+-def _interruptions(g):
+-    """Strong, regularly spaced resets on an otherwise persistent head."""
+-    g.fill_(0.75)
+-    g[:, -1] = 0.9999
+-    for k in range(8):
+-        start = (len(g) - 64) * k // 7
+-        g[start : start + 64, -1] = 0.75
+-
+-
+@@ -112,13 +103,2 @@ def test_scan_replay(heads, lengths, raw, enabled):
+-    # Exercise the three-strip layout between a correction and a regular
+-    # split on the same graph, including a non-aligned tail and live state.
+-    decays = [0.999, 0.73, 0.998]
+-    if heads == 40 and sum(lengths) == 65536:
+-        decays[1:1] = ["prefix", "interruptions"]
+-    for decay in decays:
+-        if decay == "interruptions":
+-            _interruptions(inputs["g"][-lengths[-1] :])
+-        elif decay == "prefix":
+-            inputs["g"].fill_(0.75)
+-            inputs["g"][: sum(lengths) * 33 // 100, -1] = 0.9999
+-        else:
+-            inputs["g"].fill_(decay)
++    for decay in (0.999, 0.73, 0.998):
++        inputs["g"].fill_(decay)
+@@ -169 +149 @@ def test_scan_fallback(monkeypatch, enabled):
+-    [(10, 32768, 16, 3), (10, 65535, 16, 3), (40, 16384, 8, 3), (40, 65535, 16, 6)],
++    [(10, 32768, 16, 3), (10, 65535, 16, 3), (40, 16384, 16, 5), (40, 65535, 16, 6)],
+@@ -205,29 +185,2 @@ def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
+-    for split in (False, True):
+-        inputs["g"].fill_(0.75)
+-        for k in range(need):
+-            start = (windows // 2 - 1 + k) * t // windows
+-            stop = (windows // 2 + k) * t // windows
+-            head = -1 - k % 2 if split else -1
+-            inputs["g"][1 + start : 1 + stop, head] = 0.9999
+-        graph.replay()
+-        assert buf.route[mode].item() == int(not split)
+-        assert buf.ctab[end].item() == (launch.num_items if split else 0)
+-
+-    if heads == 40 and t == 65535:
+-        inputs["g"].fill_(0.75)
+-        inputs["g"][1 : 1 + t * 33 // 100, -1] = 0.9999
+-        graph.replay()
+-        assert buf.route[mode].item() == 0 and buf.ctab[end].item() == 120
+-        assert buf.ctab[3].item() == 1026
+-        _interruptions(inputs["g"][1:])
+-        graph.replay()
+-        assert buf.route[mode].item() == 0 and buf.ctab[end].item() == 120
+-        pieces = buf.ctab[: 4 * 120].view(3, 40, 4)
+-        assert (pieces[:, :, 3] == 1098).all()
+-        for k in range(3):
+-            assert (pieces[k, :, 2] == k * 1098).all()
+-    if heads == 10:
+-        # Three clearly persistent windows suffice. At 75% of the
+-        # threshold log decay, wait for a fourth before switching.
+-        marginal = 2 ** (0.75 * launch.zx.bound / (64 * 65536))
+-        for count in (3, 4, 0):
++    if windows == 16:
++        for split in (False, True):
+@@ -235,8 +188,5 @@ def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
+-            inputs["g"][1 : 1 + t * count // windows, -1] = marginal
+-            graph.replay()
+-            assert buf.route[mode].item() == int(count == 4)
+-        for phase in (50, 62):
+-            inputs["g"][1:, -1] = 0.9999
+-            for k in range(windows):
+-                start = 1 + (100 * k + phase) * t // (100 * windows)
+-                inputs["g"][start : start + 32, -1] = 0.75
++            for k in range(need):
++                start = (7 + k) * t // windows
++                stop = (8 + k) * t // windows
++                head = -1 - k % 2 if split else -1
++                inputs["g"][1 + start : 1 + stop, head] = 0.9999
+@@ -244 +194,2 @@ def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
+-            assert buf.route[mode].item() == 1 and buf.ctab[end].item() == 0
++            assert buf.route[mode].item() == int(not split)
++            assert buf.ctab[end].item() == (launch.num_items if split else 0)

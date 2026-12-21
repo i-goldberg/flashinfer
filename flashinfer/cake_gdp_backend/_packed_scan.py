@@ -131,7 +131,7 @@ def place(lengths, h, sm):
 
 
 def correction(t, h):
-    """Pair a packed split with a two-role correction on the isolated tail.
+    """Return the correction layout and whether Cake registered it for this tail.
 
     Reuse the registered long H40 layout when available. The standalone
     schedule uses the same SM100 multi-item generator at the actual length,
@@ -143,21 +143,21 @@ def correction(t, h):
     if native is not None:
         _, cls = native
         if j._zx_key(cls) != (2 | j.ZX_MI):
-            return None
+            return None, False
     else:
         # Two chain roles per head, two adjacent correction tiles per job.
         cls = (h, t, t, 0, 0, 2, 1000, 1500, j._SG, 2200, 2200, j.ZX_MI | 2)
     zx = j.zx_launch(_ARCH, h, _SMS, 0, data, 4, t, cls)
     if zx is None or zx.name != "cake_gdp_23c5a451c4db0d5dddff":
-        return None
+        return None, False
     if max(zx.cws_bytes, zx.tws_bytes) >= 2**31 or zx.grid > _SMS:
-        return None
+        return None, False
     # The packed cuts tolerate longer recovery than the ordinary split.
     # Switch by the time the 256-chunk recovery limit would serialize a
     # head. Probe units are log2(decay) summed over 64 tokens in Q16.
     factor = 12 if h == 10 else 5
     bound = min(-12000 if h == 10 else -11200, j._ZX_THR_Q * 64 * factor // t)
-    return zx._replace(bound=bound)
+    return zx._replace(bound=bound), native is not None
 
 
 def intervals(t):
@@ -250,6 +250,27 @@ def _rebase_chain(zx, cu, h):
     return zx._replace(words=w.tobytes(), q=d, q_start=d, q_end=cu[-1])
 
 
+def _thirds(launch, cu):
+    """Delay the first split past a slow prefix on long H40 calls."""
+    d = len(cu) - 2
+    # Three equal strips per head, rounded to 128 tokens. Each strip is
+    # longer than the 256-chunk lookback, so no cut reads the initial seed.
+    span = 6 * ceil_div(cu[-1] - d, 3 * 128)
+    count = 3 * 40
+    if span <= 256 or not count <= launch.grid <= launch.num_items:
+        raise ValueError("incompatible three-way split")
+    words = array("i", launch.words)
+    # Retain the original table size and guard. The last CTAs have no work.
+    words[: 4 * count] = array(
+        "i", (v for i in range(count) for v in (d, i % 40, i // 40 * span, span))
+    )
+    at = 4 * launch.num_items
+    words[at : at + launch.grid + 1] = array(
+        "i", (min(i, count) for i in range(launch.grid + 1))
+    )
+    return words.tobytes()
+
+
 @lru_cache(maxsize=128)
 def plan(cu, h, kind, route_words):
     """Return (long launch, number of singletons, optional finer item table)."""
@@ -269,10 +290,12 @@ def plan(cu, h, kind, route_words):
     if kind == "intervals":
         return fast, d, None
     if kind == "chain":
-        zx = correction(t, h)
-        if h == 10 or cu[-1] == 65536:
-            # The single-block probe uses just the uniform table on long
-            # calls. Share the original words with its fine-table input.
+        zx, registered = correction(t, h)
+        # Keep the native joint launch for registered intermediate H40
+        # schedules and for mixed batches competing with singleton work.
+        if h == 40 and cu[-1] == 65536:
+            alt = _thirds(fast, cu)
+        elif h == 10 or (not d and not registered):
             alt = fast.words
     else:
         zx = j.prefill_v6_launch(
@@ -297,8 +320,7 @@ def plan(cu, h, kind, route_words):
         at=len(padded) // 4,
         ident=("packed", kind, h, cu, zx.name, zx.bound, route_words),
     )
-    if alt is None:
-        fast = fast._replace(name=j._ZX_C_PROGRAMS[fast.name])
+    fast = fast._replace(name=j._ZX_C_PROGRAMS[fast.name])
     return fast._replace(zx=zx), d, alt
 
 

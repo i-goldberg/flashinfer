@@ -80,7 +80,24 @@ def test_correction_tiles_cover_exact_tail(heads):
             cu, heads, kind, scan.j._ZX_ROUTE_WORDS.get("sm_100a")
         )
         assert prefix == d
-        assert fine is (launch.words if heads == 10 or length == 65536 else None)
+        if heads == 40 and length == 65536:
+            words = array("i", fine)
+            end = 4 * launch.num_items
+            assert launch.grid == 152
+            assert list(words[end : end + 153]) == [*range(120), *([120] * 33)]
+            assert list(words[end + 153 :]) == [d + 1, *cu]
+            for i in range(120):
+                assert list(words[4 * i : 4 * i + 4]) == [
+                    d,
+                    i % 40,
+                    i // 40 * 1026,
+                    1026,
+                ]
+        elif heads == 40 and (d or scan.correction(length, heads)[1]):
+            assert fine is None
+        else:
+            assert fine is launch.words
+        assert launch.name == scan.j._ZX_C_PROGRAMS["cake_gdp_94a25162f6a0185a9748"]
         assert not launch.flags and launch.num_items < 280
         z = launch.zx
         assert z is not None and max(z.cws_bytes, z.tws_bytes) < 2**31
@@ -126,7 +143,10 @@ def test_registered_correction_is_reused(monkeypatch):
     native = scan.j.zx_launch(
         "sm_100a", 40, 152, 0, array("i", (0, t)).tobytes(), 4, t, cls
     )
-    assert scan.correction(t, 40).words == native.words
+    layout, registered = scan.correction(t, 40)
+    assert registered and layout.words == native.words
+    _, _, alt = scan.plan((0, t), 40, "chain", scan.j._ZX_ROUTE_WORDS.get("sm_100a"))
+    assert alt is None
 
 
 def test_intervals_cover_heads_and_seed_first():

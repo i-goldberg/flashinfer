@@ -62,7 +62,15 @@ def prepare(call, *operands):
     slots = []
     for pos, value in enumerate(template):
         if isinstance(value, torch.Tensor) and value.data_ptr() in ptrs:
-            slots.append((pos, ptrs[value.data_ptr()]))
+            i = ptrs[value.data_ptr()]
+            # RN uses an unread int64 placeholder aliasing the FP16 pool.
+            # Retain neither its storage nor a reference to the first batch.
+            if value.dtype == torch.int64 and i == 5:
+                template[pos] = torch.empty_like(value)
+                continue
+            if _layout(value) != layout[i]:
+                raise NotImplementedError("unexpected operand view")
+            slots.append((pos, i))
             template[pos] = None
     if set(i for _, i in slots) != set(range(len(operands))):
         raise NotImplementedError("unmapped input or output")

@@ -198,6 +198,32 @@ def _render(source, binding, dtype, vector_store):
     binding = _once(
         binding, "&v_num_seqs};", "&v_num_seqs, &v_cp, &v_cp_stride, &v_cp_after};"
     )
+    if dtype == torch.float16:
+        # The recurrence and split workspace stay FP32. Convert aligned pairs
+        # only at the state boundary. The snapshot never feeds the live tail.
+        for state in ("initial_state", "output_state"):
+            decl = f"float* __restrict__ {state}"
+            source = _once(source, decl, decl.replace("float*", "__half*"))
+            binding = _once(binding, decl, decl.replace("float*", "__half*"))
+            check = f"check_dtype(a_{state}, DLDataType{{kDLFloat, 32, 1}}"
+            binding = _once(binding, check, check.replace("32", "16"))
+        for side in ("top", "bot"):
+            load = f"*reinterpret_cast<const float2*>(initial_state + base_{side} + (long long)col_pair)"
+            source = _once(
+                source,
+                load,
+                "__half22float2(" + load.replace("float2*", "__half2*") + ")",
+            )
+            store = f"*reinterpret_cast<float2*>((output_state + (fs_{side} + (long long)col_pair2)) + 0) = _v2;"
+            source = _once(
+                source,
+                store,
+                store.replace("float2*", "__half2*").replace(
+                    "= _v2;", "= __float22half2_rn(_v2);"
+                ),
+            )
+        # On a stale plan write two half NaNs instead of a float NaN.
+        source = source.replace("2143289344;", "0x7e007e00u;")
     return source, binding
 
 

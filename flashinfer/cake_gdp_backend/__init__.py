@@ -1520,9 +1520,22 @@ def cake_chunk_gated_delta_product(
     ):
         from ..gdp_checkpoint import check_disjoint, prepare_checkpoints
 
-        if not blackwell or v6_state is None or v6_state.pool:
+        dense_half = (
+            initial_state is not None
+            and initial_state.dtype == torch.float16
+            and output_final_state
+            and output_state is not None
+            and output_state.dtype == torch.float16
+            and state_indices is None
+            and output_state_indices is None
+            and rand_seed is None
+            and initial_state.is_contiguous()
+            and output_state.is_contiguous()
+            and initial_state.data_ptr() % 4 == output_state.data_ptr() % 4 == 0
+        )
+        if not blackwell or v6_state is None or (v6_state.pool and not dense_half):
             raise NotImplementedError(
-                "Cake GDP checkpoints require dense FP32 state on SM100, SM103 or SM107"
+                "Cake GDP checkpoints require dense FP32 or aligned dense FP16 RN state on SM100, SM103 or SM107"
             )
         checkpoints = prepare_checkpoints(
             q,
@@ -1533,6 +1546,7 @@ def cake_chunk_gated_delta_product(
             checkpoint_after_block,
             checkpoint_dtype,
             state_checkpoints,
+            dense_half=dense_half,
         )
         check_disjoint(checkpoints, k, g, beta, output, initial_state, output_state)
     if N == 0:

@@ -36,7 +36,9 @@ def check_disjoint(checkpoints, *tensors):
             )
 
 
-def prepare_checkpoints(q, v, cu_seqlens, n, interval, after, dtype, buffer):
+def prepare_checkpoints(
+    q, v, cu_seqlens, n, interval, after, dtype, buffer, *, dense_half=False
+):
     """Use the cuDNN capacity bound so allocation needs no device-side lengths."""
     if (
         not isinstance(interval, int)
@@ -57,7 +59,10 @@ def prepare_checkpoints(q, v, cu_seqlens, n, interval, after, dtype, buffer):
         raise ValueError("state_checkpoints must be a tensor")
     if dtype is None:
         dtype = q.dtype if buffer is None else buffer.dtype
-    if dtype not in (q.dtype, torch.float32):
+    if dense_half:
+        if dtype != torch.float16:
+            raise ValueError("dense FP16 checkpoints require checkpoint_dtype=float16")
+    elif dtype not in (q.dtype, torch.float32):
         raise ValueError("checkpoint_dtype must be float32 or q.dtype")
     extra = 0 if after else cu_seqlens.numel() - 1
     capacity = max(q.shape[0] * n // interval + extra, 1)

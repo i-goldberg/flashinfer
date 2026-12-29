@@ -239,6 +239,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Sequence
 
 import torch
+from .prepared import _submit
 import tvm_ffi
 
 from . import cake_build
@@ -26275,7 +26276,7 @@ def run_zx_launcher(
     """Run a routed call (``v6_zx_launcher``) on the raw CUDA stream ``stream`` of device
     ``device_index``: the probe with ``probe_args``, then the combined program or the two separate programs."""
     with tvm_ffi.use_raw_stream(ffi_cuda_device(device_index), stream):
-        launcher(*probe_args, *[values[name] for name in names])
+        _submit(launcher, (*probe_args, *[values[name] for name in names]), probe=True)
 
 
 # ---- END NATIVE PLAN CHOOSER ----
@@ -27836,7 +27837,7 @@ def run_module(
             entry(*args)
         return
     with tvm_ffi.use_raw_stream(ffi_cuda_device(device_index), stream):
-        entry(*args)
+        _submit(entry, args)
 
 
 # per record: its arguments in kernel order, each (grid axis, "") or (-1, logical name); and the loaded entry of each

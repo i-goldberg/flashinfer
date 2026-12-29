@@ -134,7 +134,7 @@ _BIND = """
 """
 
 
-def _render(source, binding, dtype, vector_store):
+def _render(source, binding, dtype, vector_store, half_state=False):
     """Specialize only verified exports with the expected state load sites."""
     ctype, dltype = {
         torch.float32: ("float", "kDLFloat, 32"),
@@ -199,7 +199,7 @@ def _render(source, binding, dtype, vector_store):
     binding = _once(
         binding, "&v_num_seqs};", "&v_num_seqs, &v_cp, &v_cp_stride, &v_cp_after};"
     )
-    if dtype == torch.float16:
+    if half_state:
         # The recurrence and split workspace stay FP32. Convert aligned pairs
         # only at the state boundary. The snapshot never feeds the live tail.
         for state in ("initial_state", "output_state"):
@@ -229,10 +229,12 @@ def _render(source, binding, dtype, vector_store):
 
 
 @functools.cache
-def _module(name, arch, dtype, vector_store):
+def _module(name, arch, dtype, vector_store, half_state=False):
     entry = cake_build.libraries_by_name()[f"{name}_{arch}"]
     kernel, binding = cake_build._verified_sources(entry)
-    bodies = _render(kernel.read_text(), binding.read_text(), dtype, vector_store)
+    bodies = _render(
+        kernel.read_text(), binding.read_text(), dtype, vector_store, half_state
+    )
     bodies = tuple(text.replace(name, name + "_checkpoints") for text in bodies)
     return build_variant("checkpoints", arch, bodies, binding, entry)
 
@@ -252,7 +254,13 @@ def run(
     # Specialize on alignment once, outside the hot recurrence.
     aligned = checkpoints.data_ptr() % 8 == 0
     vector_store = checkpoints.dtype == torch.float32 and aligned
-    entry = _module(launch.name, arch, checkpoints.dtype, vector_store).run
+    entry = _module(
+        launch.name,
+        arch,
+        checkpoints.dtype,
+        vector_store,
+        values["initial_state"].dtype == torch.float16,
+    ).run
 
     def regular(plan, operands):
         args = [

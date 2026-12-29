@@ -23,6 +23,7 @@ import functools
 
 import torch
 
+from .prepared import _submit
 from . import cake_build, cake_checkpoint_split, cake_jit
 from .cake_zx_combined import _once, build_variant
 
@@ -260,7 +261,9 @@ def run(
         with cake_jit.tvm_ffi.use_raw_stream(
             cake_jit.ffi_cuda_device(device_index), stream
         ):
-            entry(*args, checkpoints, interval // 64, int(after), plan.grid, 1, 1)
+            _submit(
+                entry, (*args, checkpoints, interval // 64, int(after), plan.grid, 1, 1)
+            )
 
     total = values["total_tokens"]
     if (
